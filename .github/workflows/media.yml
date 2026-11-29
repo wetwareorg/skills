@@ -82,6 +82,9 @@ jobs:
           retention-days: 7
 
   smoke:
+    name: smoke (${{ matrix.name }})
+    concurrency:
+      group: smoke-${{ matrix.name }}-${{ github.event.pull_request.head.sha }}
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'smoke') && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
