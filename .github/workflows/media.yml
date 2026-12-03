@@ -1,0 +1,113 @@
+name: media
+run-name: media ${{ inputs.tag || github.event_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: Higgsfield endpoint id (from the model's API page)
+        required: true
+        default: higgsfield-ai/soul/standard
+      args:
+        description: JSON request body for the endpoint
+        required: true
+      tag:
+        description: Caller nonce; names the run and is the Idempotency-Key
+        required: false
+      timeout:
+        description: Seconds to wait before cancelling
+        required: false
+        default: "1200"
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m py_compile media/hf.py media-image/scripts/media.py media-video/scripts/media.py
+      - run: cmp media-image/scripts/media.py media-video/scripts/media.py
+      - name: Skill frontmatter
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad = 0
+          for p in sorted(pathlib.Path(".").glob("*/SKILL.md")):
+              m = re.match(r"---\n(.*?)\n---\n", p.read_text(), re.S)
+              head = m.group(1) if m else ""
+              name = re.search(r"^name: *(\S+)", head, re.M)
+              ok = bool(name) and name.group(1) == p.parent.name and re.search(r"^description: *\S", head, re.M)
+              print(("ok  " if ok else "BAD ") + str(p))
+              bad += not ok
+          sys.exit(bad)
+          PY
+      - name: Higgsfield key
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          HIGGSFIELD_API_KEY: ${{ secrets.HIGGSFIELD_API_KEY }}
+        run: python3 media/hf.py check
+
+  generate:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate
+        env:
+          HIGGSFIELD_API_KEY: ${{ secrets.HIGGSFIELD_API_KEY }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          ARGS: ${{ inputs.args }}
+          TAG: ${{ inputs.tag }}
+          TIMEOUT: ${{ inputs.timeout }}
+        run: python3 media/hf.py run "$ENDPOINT" "$ARGS" --key "${TAG:-run-$GITHUB_RUN_ID}" --timeout "${TIMEOUT:-1200}" --out result.json
+      - name: Summary
+        if: always()
+        run: |
+          test -f result.json || exit 0
+          python3 -c "import json; r=json.load(open('result.json')); print('### media: '+str(r['status'])); [print('- '+u) for u in r['urls']]" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: result.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  smoke:
+    name: smoke (${{ matrix.name }})
+    concurrency:
+      group: smoke-${{ matrix.name }}-${{ github.event.pull_request.head.sha }}
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'smoke') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: image
+            endpoint: higgsfield-ai/soul/standard
+            args: '{"prompt":"macro photo of a blue morpho butterfly wing, studio light","aspect_ratio":"1:1","resolution":"720p","batch_size":1}'
+          - name: video
+            endpoint: bytedance/seedance-2.0/text-to-video
+            args: '{"prompt":"a blue morpho butterfly opens its wings on a lab bench, slow push in","duration":4,"resolution":"480p","aspect_ratio":"16:9","generate_audio":false}'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate ${{ matrix.name }}
+        env:
+          HIGGSFIELD_API_KEY: ${{ secrets.HIGGSFIELD_API_KEY }}
+        run: python3 media/hf.py run "${{ matrix.endpoint }}" '${{ matrix.args }}' --key "smoke-${{ matrix.name }}-${{ github.event.pull_request.head.sha }}" --timeout 1200 --out result.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.name }}
+          path: result.json
+          if-no-files-found: ignore
+          retention-days: 7
